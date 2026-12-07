@@ -410,7 +410,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int) {
         &settings);
     g_bridge->Start();
 
-    SetTimer(g_hwnd, 1, 200, nullptr);
+    SetTimer(g_hwnd, 1, 20, nullptr);
     ShowWindow(g_hwnd, SW_SHOWNORMAL);
     UpdateWindow(g_hwnd);
 

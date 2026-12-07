@@ -1,676 +1,537 @@
 (function () {
   'use strict';
 
-  var call = window.Bitflow.call;
-  var rows = new Map();
-  var samples = new Map();
-  var hashes = new Map();
-  var view = {
-    screen: 'tasks',
-    filter: 'all',
-    paused: false,
-    info: {},
+  var api = window.Bitflow;
+
+  var state = {
+    theme: 'light',
     settings: null,
-    counts: { all: 0, active: 0, completed: 0, failed: 0 }
+    sessions: [],          // { id, term, fit, pane, shell, decoder, title, alive }
+    activeId: 0
   };
 
-  var listEl = document.getElementById('list');
-  var tpl = document.getElementById('row-template');
-  var toastEl = document.getElementById('toast');
-  var dialog = document.getElementById('add-dialog');
-  var form = document.getElementById('add-form');
-  var errEl = document.getElementById('dialog-error');
-  var btnPause = document.getElementById('btn-pause');
-  var btnResume = document.getElementById('btn-resume');
-  var termEl = document.getElementById('term-output');
-  var termInput = document.getElementById('term-input');
-  var probeEl = document.getElementById('probe-result');
-  var hintEl = document.getElementById('settings-hint');
-
-  var STATE_TEXT = {
-    queued: '排队中',
-    downloading: '下载中',
-    verifying: '校验中',
-    completed: '已完成',
-    failed: '失败',
-    cancelled: '已取消'
+  var el = {
+    sessionList: document.getElementById('session-list'),
+    newBtn: document.getElementById('btn-new'),
+    emptyNew: document.getElementById('btn-empty-new'),
+    shellMenu: document.getElementById('shell-menu'),
+    title: document.getElementById('session-title'),
+    sub: document.getElementById('session-sub'),
+    termWrap: document.querySelector('.term-wrap'),
+    empty: document.getElementById('term-empty'),
+    engineDot: document.getElementById('engine-dot'),
+    engineLabel: document.getElementById('engine-label'),
+    statShell: document.getElementById('stat-shell'),
+    statSize: document.getElementById('stat-size'),
+    statPid: document.getElementById('stat-pid'),
+    clearBtn: document.getElementById('btn-clear'),
+    cmdBtn: document.getElementById('btn-cmd'),
+    settingsBtn: document.getElementById('btn-settings'),
+    toast: document.getElementById('toast')
   };
 
-  var ACTIVE_STATES = ['queued', 'downloading', 'verifying'];
+  var toastTimer = 0;
 
-  function fmtBytes(value) {
-    var n = Number(value) || 0;
-    if (n < 1024) return Math.round(n) + ' B';
-    var units = ['KB', 'MB', 'GB', 'TB'];
-    var i = -1;
-    do {
-      n /= 1024;
-      i++;
-    } while (n >= 1024 && i < units.length - 1);
-    return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)) + ' ' + units[i];
+  function fatal(text) {
+    var sub = document.querySelector('.empty-sub');
+    var title = document.querySelector('.empty-title');
+    if (title) title.textContent = '会话启动失败';
+    if (sub) sub.textContent = text;
+    el.empty.hidden = false;
   }
 
-  function fmtSpeed(value) {
-    return fmtBytes(value) + '/s';
+  window.addEventListener('error', function (ev) {
+    fatal('脚本错误：' + (ev.message || 'unknown'));
+  });
+
+  function toast(text) {
+    el.toast.textContent = text;
+    el.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.toast.hidden = true; }, 2600);
   }
 
-  function baseName(path) {
-    var parts = String(path || '').split(/[\\/]/);
-    return parts[parts.length - 1] || String(path || '');
+  // 剪贴板走宿主 Win32，不依赖 WebView2 的异步权限（自造 origin 下会被拒）
+  function copyText(text) {
+    api.call('clip.set', { text: text }).then(function (res) {
+      if (res && res.ok) toast('已复制 ' + text.length + ' 个字符');
+    }).catch(function () { toast('复制失败'); });
   }
 
-  function hostOf(url) {
-    try {
-      return new URL(url).host;
-    } catch (e) {
-      return '';
-    }
+  function pasteFromClipboard(s) {
+    api.call('clip.get', {}).then(function (res) {
+      var text = (res && res.text) || '';
+      if (!text) return;
+      s.term.paste(text);
+    }).catch(function () { toast('粘贴失败'); });
   }
 
-  function shortPath(path) {
-    var text = String(path || '');
-    if (text.length <= 72) return text;
-    return '…' + text.slice(text.length - 70);
-  }
-
-  function isZip(path) {
-    return /\.zip$/i.test(String(path || ''));
-  }
-
-  function showToast(message) {
-    toastEl.textContent = message;
-    toastEl.hidden = false;
-    requestAnimationFrame(function () {
-      toastEl.classList.add('show');
-    });
-    clearTimeout(showToast.timer);
-    showToast.timer = setTimeout(function () {
-      toastEl.classList.remove('show');
-      setTimeout(function () {
-        toastEl.hidden = true;
-      }, 220);
-    }, 3200);
-  }
-
-  function taskSpeed(item, now) {
-    var prev = samples.get(item.id);
-    var speed = 0;
-    if (prev && now > prev.t && item.done >= prev.done) {
-      speed = ((item.done - prev.done) * 1000) / (now - prev.t);
-    }
-    if (item.state !== 'downloading' && item.state !== 'verifying') speed = 0;
-    var smoothed = prev ? prev.speed * 0.7 + speed * 0.3 : speed;
-    if (!prev || Math.abs(smoothed - speed) < 4096) smoothed = speed;
-    samples.set(item.id, { done: item.done, t: now, speed: smoothed });
-    return smoothed;
-  }
-
-  function matches(item) {
-    switch (view.filter) {
-      case 'active':
-        return ACTIVE_STATES.indexOf(item.state) !== -1;
-      case 'completed':
-        return item.state === 'completed';
-      case 'failed':
-        return item.state === 'failed' || item.state === 'cancelled';
-      default:
-        return true;
-    }
-  }
-
-  function createRow(item) {
-    var el = tpl.content.firstElementChild.cloneNode(true);
-    el.dataset.task = String(item.id);
-    el.querySelector('.file-name').textContent = baseName(item.path);
-    el.querySelector('.file-host').textContent = hostOf(item.url);
-    el.querySelector('.file-sub').textContent = shortPath(item.path);
-    el.querySelector('.file-sub').title = item.path;
-
-    el.querySelector('.act-cancel').addEventListener('click', function () {
-      call('dl.cancel', { task: item.id }).catch(function (error) {
-        showToast(error.message);
-      });
-    });
-
-    el.querySelector('.act-open').addEventListener('click', function () {
-      call('shell.reveal', { path: el.dataset.path || '' }).catch(function (error) {
-        showToast(error.message);
-      });
-    });
-
-    el.querySelector('.act-extract').addEventListener('click', function () {
-      call('task.extract', { task: item.id }).catch(function (error) {
-        showToast(error.message);
-      });
-    });
-
-    listEl.appendChild(el);
-    rows.set(item.id, el);
-    return el;
-  }
-
-  function applyHash(el, id) {
-    var chip = el.querySelector('.hash-chip');
-    var info = hashes.get(id);
-    if (!info || !info.hex) {
-      chip.hidden = true;
-      return;
-    }
-    chip.hidden = false;
-    chip.textContent = info.algo + ' ' + info.hex.slice(0, 12) + '…';
-    chip.title = info.algo.toUpperCase() + ': ' + info.hex;
-  }
-
-  function updateRow(item, now, solo) {
-    var el = rows.get(item.id) || createRow(item);
-    el.dataset.path = item.path;
-    el.dataset.state = item.state;
-
-    var pct = 0;
-    if (item.size > 0) pct = Math.min(100, (item.done / item.size) * 100);
-    else if (item.state === 'completed') pct = 100;
-
-    var bar = el.querySelector('.bar');
-    var indeterminate = item.size === 0 && (item.state === 'downloading' || item.state === 'verifying');
-    bar.classList.toggle('is-indeterminate', indeterminate);
-    el.querySelector('.bar-fill').style.width = indeterminate ? '100%' : pct.toFixed(1) + '%';
-
-    var doneBytes = item.done;
-    if (solo && item.size === 0 && solo.done > doneBytes) doneBytes = solo.done;
-    el.querySelector('.cell-progress').textContent =
-      item.size > 0 ? fmtBytes(doneBytes) + ' / ' + fmtBytes(item.size) : fmtBytes(doneBytes);
-
-    var speed = taskSpeed(item, now);
-    if ((item.state === 'downloading' || item.state === 'verifying') && speed < 1 && solo) {
-      speed = solo.speed || 0;
-    }
-    el.querySelector('.cell-speed').textContent =
-      item.state === 'downloading' || item.state === 'verifying' ? fmtSpeed(speed) : '—';
-
-    var badge = el.querySelector('.cell-state .badge');
-    badge.textContent = STATE_TEXT[item.state] || item.state;
-
-    var completed = item.state === 'completed';
-    el.querySelector('.act-open').hidden = !completed;
-    el.querySelector('.act-extract').hidden = !(completed && isZip(item.path));
-    el.querySelector('.act-cancel').hidden = !(item.state === 'queued' || item.state === 'downloading' || item.state === 'verifying');
-
-    applyHash(el, item.id);
-
-    el.hidden = view.screen !== 'tasks' || !matches(item);
-  }
-
-  function refreshNav() {
-    document.querySelectorAll('[data-count]').forEach(function (node) {
-      node.textContent = String(view.counts[node.dataset.count] || 0);
-    });
-    document.querySelectorAll('.nav-item').forEach(function (node) {
-      var active;
-      if (view.screen === 'tasks') {
-        active = node.dataset.view === 'tasks' && (node.dataset.filter || 'all') === view.filter;
-      } else {
-        active = node.dataset.view === view.screen;
-      }
-      node.classList.toggle('is-active', active);
-    });
-  }
-
-  function termAtBottom() {
-    return termEl.scrollTop + termEl.clientHeight >= termEl.scrollHeight - 24;
-  }
-
-  function termScrollBottom() {
-    termEl.scrollTop = termEl.scrollHeight;
-  }
-
-  function appendTerm(kind, text, level) {
-    var stick = termAtBottom();
-    var row = document.createElement('div');
-    row.className = 'term-line';
-    row.dataset.kind = kind || 'out';
-    if (level) row.dataset.level = level;
-    row.textContent = text;
-    termEl.appendChild(row);
-    while (termEl.children.length > 1200) termEl.removeChild(termEl.firstChild);
-    if (stick) termScrollBottom();
-    return row;
-  }
-
-  function appendLogRecords(records) {
-    if (!records || !records.length) return;
-    records.forEach(function (rec) {
-      var date = new Date(rec.time || Date.now());
-      var stamp = String(date.getHours()).padStart(2, '0') + ':' +
-        String(date.getMinutes()).padStart(2, '0') + ':' +
-        String(date.getSeconds()).padStart(2, '0');
-      var level = String(rec.level || 'info');
-      appendTerm('log', stamp + '  ' + level.toUpperCase().padEnd(5, ' ') + ' ' + (rec.text || ''), level);
-    });
-  }
-
-  var history = [];
-  var historyIndex = 0;
-
-  function runCommand(line) {
-    var text = String(line || '').trim();
-    if (!text) return;
-    appendTerm('echo', '❯ ' + text);
-    if (text.toLowerCase() === 'clear' || text.toLowerCase() === 'cls') {
-      termEl.innerHTML = '';
-      return;
-    }
-    history.push(text);
-    historyIndex = history.length;
-    call('term.exec', { line: text })
-      .catch(function (error) {
-        appendTerm('err', error.message);
-      });
-  }
-
-  function onTermKey(event) {
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      runCommand(termInput.value);
-      termInput.value = '';
-      return;
-    }
-    if (event.key === 'ArrowUp') {
-      if (!history.length) return;
-      event.preventDefault();
-      historyIndex = Math.max(0, historyIndex - 1);
-      termInput.value = history[historyIndex] || '';
-      return;
-    }
-    if (event.key === 'ArrowDown') {
-      if (!history.length) return;
-      event.preventDefault();
-      historyIndex = Math.min(history.length, historyIndex + 1);
-      termInput.value = historyIndex >= history.length ? '' : history[historyIndex];
-      return;
-    }
-    if (event.key === 'l' && event.ctrlKey) {
-      event.preventDefault();
-      termEl.innerHTML = '';
-    }
-  }
-
-  function handleAsync(msg) {
-    if (msg.type === 'term') {
-      (msg.lines || []).forEach(function (item) {
-        if (item.kind === 'clear') {
-          termEl.innerHTML = '';
-          return;
-        }
-        appendTerm(item.kind || 'out', item.text || '');
-      });
-      return;
-    }
-    if (msg.type === 'verify') {
-      hashes.set(msg.task, { algo: msg.algo || 'sha256', hex: msg.hex || '', ok: msg.ok });
-      var el = rows.get(msg.task);
-      if (el) applyHash(el, msg.task);
-      return;
-    }
-    if (msg.type === 'extract') {
-      if (msg.ok) {
-        showToast('解压完成：' + String(msg.dest || '').split(/[\\/]/).pop() + '（' + (msg.files || 0) + ' 个文件）');
-      } else {
-        showToast('解压失败：' + (msg.error || '未知错误'));
-      }
-      return;
-    }
-    if (msg.type === 'probe') {
-      var speed = msg.speed ? (msg.speed / 1048576).toFixed(2) + ' MB/s' : '—';
-      if (msg.ok && msg.partial) {
-        probeEl.textContent = '已收 ' + fmtBytes(msg.received) + ' · ' + speed +
-          '（15 秒内未读完，按已收字节估算）';
-      } else {
-        probeEl.textContent = msg.ok
-          ? 'HTTP ' + Math.round(msg.status) + ' · ' + Math.round(msg.ms) + ' ms · ' + speed + ' · ' + fmtBytes(msg.received)
-          : '失败：' + (msg.error || ('HTTP ' + Math.round(msg.status)));
-      }
-    }
-  }
-
-  function renderTick(msg) {
-    var now = performance.now();
-    var items = msg.items || [];
-    var alive = new Set();
-
-    view.counts = { all: 0, active: 0, completed: 0, failed: 0 };
-
-    var progress = msg.progress || {};
-    var solo = null;
-
-    items.forEach(function (item) {
-      alive.add(item.id);
-      view.counts.all++;
-      if (ACTIVE_STATES.indexOf(item.state) !== -1) view.counts.active++;
-      if (item.state === 'completed') view.counts.completed++;
-      if (item.state === 'failed' || item.state === 'cancelled') view.counts.failed++;
-    });
-
-    if (view.counts.active === 1) solo = progress;
-
-    items.forEach(function (item) {
-      updateRow(item, now, solo);
-    });
-
-    rows.forEach(function (el, id) {
-      if (!alive.has(id)) {
-        el.remove();
-        rows.delete(id);
-        samples.delete(id);
-      }
-    });
-
-    document.body.classList.toggle('has-items', rows.size > 0);
-
-    document.getElementById('speed').textContent = fmtSpeed(progress.speed || 0);
-    document.getElementById('stat-queue').textContent = '排队 ' + (progress.queued || 0);
-    document.getElementById('stat-active').textContent = '活动 ' + (progress.active || 0);
-    document.getElementById('stat-total').textContent = '已下载 ' + fmtBytes(progress.done || 0);
-
-    if (typeof progress.paused === 'boolean') {
-      view.paused = progress.paused;
-      btnPause.disabled = view.paused;
-      btnResume.disabled = !view.paused;
-    }
-
-    if (msg.events && msg.events.length) {
-      msg.events.forEach(function (event) {
-        if (event.kind === 'completed') {
-          showToast(baseName(event.path) + ' 下载完成');
-        } else {
-          showToast(baseName(event.path) + ' 下载失败' + (event.message ? '：' + event.message : ''));
-        }
-      });
-    }
-
-    if (msg.logs) appendLogRecords(msg.logs);
-    if (msg.async) msg.async.forEach(handleAsync);
-
-    refreshNav();
-  }
-
-  function setFilter(filter) {
-    view.filter = filter;
-    document.querySelectorAll('.row').forEach(function (el) {
-      var state = el.dataset.state;
-      var keep =
-        filter === 'all' ||
-        (filter === 'active' && ACTIVE_STATES.indexOf(state) !== -1) ||
-        (filter === 'completed' && state === 'completed') ||
-        (filter === 'failed' && (state === 'failed' || state === 'cancelled'));
-      el.hidden = !keep;
-    });
-    refreshNav();
-  }
-
-  function setScreen(screen) {
-    view.screen = screen;
-    document.querySelectorAll('.view').forEach(function (node) {
-      node.hidden = node.dataset.view !== screen;
-    });
-    if (screen === 'settings') loadSettings();
-    if (screen === 'term') {
-      termScrollBottom();
-      termInput.focus();
-    }
-    refreshNav();
-  }
-
-  function openDialog() {
-    errEl.hidden = true;
-    form.reset();
-    dialog.showModal();
-    setTimeout(function () {
-      document.getElementById('f-url').focus();
-    }, 30);
-  }
-
-  function suggestPath() {
-    var url = document.getElementById('f-url').value.trim();
-    var path = document.getElementById('f-path');
-    if (!url || path.value) return;
-    var name = 'download.bin';
-    try {
-      var parsed = new URL(url);
-      var seg = parsed.pathname.split('/').filter(Boolean).pop();
-      if (seg) name = decodeURIComponent(seg);
-    } catch (e) {
-      /* 非法 URL，保留默认名 */
-    }
-    var dir = (view.settings && view.settings.downloadDir) || view.info.downloads || '';
-    path.value = dir ? dir + '\\' + name : name;
-  }
-
-  function submitForm(event) {
-    event.preventDefault();
-    errEl.hidden = true;
-
-    var url = document.getElementById('f-url').value.trim();
-    var path = document.getElementById('f-path').value.trim();
-    if (!url || !path) {
-      errEl.textContent = '下载地址和保存路径都不能为空。';
-      errEl.hidden = false;
-      return;
-    }
-
-    var sizeText = document.getElementById('f-size').value.replace(/[^0-9]/g, '');
-    var algo = document.getElementById('f-algo').value;
-    var digest = document.getElementById('f-digest').value.trim();
-    var mirrors = document.getElementById('f-mirrors').value
-      .split('\n')
-      .map(function (line) { return line.trim(); })
-      .filter(Boolean);
-
-    var payload = {
-      url: url,
-      path: path,
-      size: sizeText ? Number(sizeText) : 0,
-      priority: document.getElementById('f-priority').value,
-      algo: algo,
-      digest: algo === 'none' ? '' : digest
+  function themeColors() {
+    var dark = state.theme === 'dark';
+    return {
+      background: dark ? '#1f1f1f' : '#ffffff',
+      foreground: dark ? '#e6e6e6' : '#242424',
+      cursor: dark ? '#4cc2ff' : '#0f6cbd',
+      cursorAccent: dark ? '#1f1f1f' : '#ffffff',
+      selectionBackground: dark ? 'rgba(76,194,255,0.28)' : 'rgba(15,108,189,0.20)',
+      black: dark ? '#1f1f1f' : '#242424',
+      red: dark ? '#ff8080' : '#b10e1c',
+      green: dark ? '#54b054' : '#0e700e',
+      yellow: dark ? '#e0c94a' : '#7a6a00',
+      blue: dark ? '#479ef5' : '#0f6cbd',
+      magenta: dark ? '#c586c0' : '#7a3e9d',
+      cyan: dark ? '#4ec9b0' : '#0f6f74',
+      white: dark ? '#e6e6e6' : '#242424',
+      brightBlack: dark ? '#8a8a8a' : '#616161'
     };
-    if (mirrors.length) payload.mirrors = mirrors;
-
-    call('dl.add', payload)
-      .then(function () {
-        dialog.close();
-        setScreen('tasks');
-        setFilter('all');
-      })
-      .catch(function (error) {
-        errEl.textContent = error.message;
-        errEl.hidden = false;
-      });
   }
 
-  function togglePause(paused) {
-    var cmd = paused ? 'engine.pause' : 'engine.resume';
-    call(cmd)
-      .then(function () {
-        view.paused = paused;
-        btnPause.disabled = paused;
-        btnResume.disabled = !paused;
-        showToast(paused ? '已暂停派发新任务' : '已恢复下载');
-      })
-      .catch(function (error) {
-        showToast(error.message);
-      });
+  function termOptions() {
+    var s = state.settings || {};
+    return {
+      fontFamily: s.fontFamily || 'Cascadia Mono',
+      fontSize: s.fontSize || 14,
+      scrollback: s.scrollback || 8000,
+      cursorStyle: s.cursorStyle || 'bar',
+      cursorBlink: true,
+      allowTransparency: false,
+      convertEol: false,
+      theme: themeColors(),
+      windowsPty: { backend: 'conpty' }
+    };
   }
+
+  function active() {
+    for (var i = 0; i < state.sessions.length; i++) {
+      if (state.sessions[i].id === state.activeId) return state.sessions[i];
+    }
+    return null;
+  }
+
+  function b64ToBytes(b64) {
+    var bin = atob(b64);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function shellLabel(shell) {
+    if (shell === 'pwsh') return 'PowerShell 7';
+    if (shell === 'powershell') return 'Windows PowerShell';
+    if (shell === 'cmd') return '命令提示符';
+    if (shell === 'wsl') return 'WSL';
+    return 'Shell';
+  }
+
+  function renderRail() {
+    el.sessionList.textContent = '';
+    state.sessions.forEach(function (s) {
+      var item = document.createElement('div');
+      item.className = 'session-item' + (s.id === state.activeId ? ' is-active' : '') + (s.alive ? '' : ' s-dead');
+
+      var icon = document.createElement('span');
+      icon.className = 's-icon';
+      icon.innerHTML = '<svg viewBox="0 0 20 20" fill="none"><rect x="2.6" y="4.2" width="14.8" height="11.6" rx="1.6" stroke="currentColor" stroke-width="1.2"/><path d="m6 8.4 1.9 1.7L6 11.8M9.6 11.9h3.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+      var name = document.createElement('span');
+      name.className = 's-name';
+      name.textContent = s.title;
+
+      var close = document.createElement('span');
+      close.className = 's-close';
+      close.innerHTML = '<svg viewBox="0 0 16 16" fill="none"><path d="m5 5 6 6m0-6-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+      close.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        closeSession(s.id);
+      });
+
+      item.addEventListener('click', function () { activate(s.id); });
+      item.appendChild(icon);
+      item.appendChild(name);
+      item.appendChild(close);
+      el.sessionList.appendChild(item);
+    });
+
+    el.empty.hidden = state.sessions.length > 0;
+    el.engineLabel.textContent = state.sessions.length ? state.sessions.length + ' 个会话' : '就绪';
+    el.engineDot.classList.toggle('is-off', state.sessions.length === 0);
+  }
+
+  function activate(id) {
+    state.activeId = id;
+    var s = active();
+    state.sessions.forEach(function (x) {
+      x.pane.style.display = x.id === id ? 'block' : 'none';
+    });
+    if (s) {
+      setTimeout(function () {
+        try {
+          s.fit.fit();
+          sendResize(s);
+        } catch (e) { /* 尺寸还没稳定 */ }
+        s.term.focus();
+        el.title.textContent = s.title;
+        el.sub.textContent = 'ConPTY · ' + shellLabel(s.shell);
+        el.statShell.textContent = shellLabel(s.shell);
+        el.statSize.textContent = s.term.cols + ' × ' + s.term.rows;
+        el.statPid.textContent = 'pid ' + (s.pid || '—');
+      }, 30);
+    } else {
+      el.title.textContent = '终端';
+      el.sub.textContent = 'ConPTY · 本地 shell';
+      el.statShell.textContent = '—';
+      el.statSize.textContent = '80 × 24';
+      el.statPid.textContent = 'pid —';
+    }
+    renderRail();
+  }
+
+  function sendResize(s) {
+    api.call('term.resize', { id: s.id, cols: s.term.cols, rows: s.term.rows }).catch(function () {});
+  }
+
+  function createSession(shell) {
+    var cols = 100, rows = 28;
+    var a = active();
+    if (a) { cols = a.term.cols; rows = a.term.rows; }
+
+    api.call('term.start', { shell: shell || '', cols: cols, rows: rows }).then(function (data) {
+      var info = data.session;
+      var pane = document.createElement('div');
+      pane.className = 'term-pane';
+      pane.style.cssText = 'position:absolute;inset:0;padding:8px 0 2px 16px;display:none;';
+      el.termWrap.appendChild(pane);
+
+      var term = new window.Terminal(termOptions());
+      var fit = new window.FitAddon.FitAddon();
+      term.loadAddon(fit);
+      term.open(pane);
+
+      var s = {
+        id: info.id,
+        term: term,
+        fit: fit,
+        pane: pane,
+        shell: info.shell,
+        pid: info.pid,
+        alive: true,
+        decoder: new TextDecoder('utf-8'),
+        title: shellLabel(info.shell) + ' ' + info.id
+      };
+      state.sessions.push(s);
+
+      term.onData(function (data) {
+        api.call('term.input', { id: s.id, data: data }).catch(function (err) {
+          if (s.alive) toast(err.message);
+        });
+      });
+
+      term.onResize(function () {
+        el.statSize.textContent = term.cols + ' × ' + term.rows;
+        sendResize(s);
+      });
+
+      term.attachCustomKeyEventHandler(function (ev) {
+        if (ev.type !== 'keydown') return true;
+        if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'p') {
+          openCmdDialog();
+          return false;
+        }
+        if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 't') {
+          newSession(state.settings ? state.settings.shell : 'pwsh');
+          return false;
+        }
+        // Ctrl+Shift+C：有选区就复制，没有选区时仍按中断（^C）下发
+        if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'c') {
+          var sel = term.getSelection();
+          if (sel) { copyText(sel); return false; }
+          return true;
+        }
+        // Ctrl+Shift+V：从系统剪贴板粘贴到 PTY（忽略长按产生的重复事件）
+        if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'v') {
+          if (!ev.repeat) pasteFromClipboard(s);
+          return false;
+        }
+        return true;
+      });
+
+      activate(s.id);
+    }).catch(function (err) {
+      fatal(err.message);
+    });
+  }
+
+  function closeSession(id) {
+    api.call('term.close', { id: id }).catch(function () {});
+    var idx = -1;
+    state.sessions.forEach(function (s, i) { if (s.id === id) idx = i; });
+    if (idx < 0) return;
+    var s = state.sessions[idx];
+    try { s.term.dispose(); } catch (e) { /* ignore */ }
+    if (s.pane.parentNode) s.pane.parentNode.removeChild(s.pane);
+    state.sessions.splice(idx, 1);
+    if (state.activeId === id) {
+      var next = state.sessions[Math.min(idx, state.sessions.length - 1)];
+      activate(next ? next.id : 0);
+    } else {
+      renderRail();
+    }
+  }
+
+  function newSession(shell) {
+    el.shellMenu.hidden = true;
+    createSession(shell);
+  }
+
+  /* ---------- settings ---------- */
+
+  var settingsDialog = document.getElementById('settings-dialog');
+  var settingsHint = document.getElementById('settings-hint');
 
   function fillSettings(s) {
-    document.getElementById('s-downloadDir').value = s.downloadDir || '';
-    document.getElementById('s-smallThreads').value = s.smallThreads;
-    document.getElementById('s-largeThreads').value = s.largeThreads;
-    document.getElementById('s-maxConnections').value = s.maxConnections;
-    document.getElementById('s-speedLimitKb').value = s.speedLimitKb;
+    document.getElementById('s-shell').value = s.shell || 'pwsh';
+    document.getElementById('s-shellPath').value = s.shellPath || '';
+    document.getElementById('s-startDir').value = s.startDir || '';
+    document.getElementById('s-fontFamily').value = s.fontFamily || '';
+    document.getElementById('s-fontSize').value = s.fontSize || 14;
+    document.getElementById('s-scrollback').value = s.scrollback || 8000;
+    document.getElementById('s-cursorStyle').value = s.cursorStyle || 'bar';
     document.getElementById('s-logLevel').value = s.logLevel || 'debug';
-    document.getElementById('s-autoExtract').checked = !!s.autoExtract;
     document.getElementById('s-probeUrl').value = s.probeUrl || '';
+    document.getElementById('about-version').textContent = '1.1.0';
     document.getElementById('about-installId').textContent = s.installId || '—';
     document.getElementById('about-logDir').textContent = s.logDir || '—';
     document.getElementById('about-settingsPath').textContent = s.settingsPath || '—';
+    document.getElementById('field-shellPath').hidden = (s.shell !== 'custom');
   }
 
-  function loadSettings() {
-    call('settings.get')
-      .then(function (s) {
-        view.settings = s;
-        fillSettings(s);
-      })
-      .catch(function (error) {
-        showToast(error.message);
-      });
+  function openSettings() {
+    api.call('settings.get', {}).then(function (s) {
+      state.settings = s;
+      fillSettings(s);
+      settingsHint.hidden = true;
+      settingsDialog.showModal();
+    }).catch(function (err) { toast(err.message); });
   }
 
-  function numField(id, fallback) {
-    var raw = document.getElementById(id).value.replace(/[^0-9]/g, '');
-    if (!raw) return fallback;
-    return Number(raw);
-  }
+  document.getElementById('s-shell').addEventListener('change', function () {
+    document.getElementById('field-shellPath').hidden = this.value !== 'custom';
+  });
 
-  function saveSettings() {
-    if (!view.settings) {
-      showToast('设置尚未加载');
-      return;
-    }
+  document.getElementById('settings-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
     var payload = {
-      downloadDir: document.getElementById('s-downloadDir').value.trim(),
-      smallThreads: numField('s-smallThreads', 16),
-      largeThreads: numField('s-largeThreads', 4),
-      maxConnections: numField('s-maxConnections', 48),
-      speedLimitKb: numField('s-speedLimitKb', 0),
+      shell: document.getElementById('s-shell').value,
+      shellPath: document.getElementById('s-shellPath').value.trim(),
+      startDir: document.getElementById('s-startDir').value.trim(),
+      fontFamily: document.getElementById('s-fontFamily').value.trim() || 'Cascadia Mono',
+      fontSize: parseInt(document.getElementById('s-fontSize').value, 10) || 14,
+      scrollback: parseInt(document.getElementById('s-scrollback').value, 10) || 8000,
+      cursorStyle: document.getElementById('s-cursorStyle').value,
       logLevel: document.getElementById('s-logLevel').value,
-      autoExtract: document.getElementById('s-autoExtract').checked,
       probeUrl: document.getElementById('s-probeUrl').value.trim()
     };
+    api.call('settings.set', payload).then(function (res) {
+      state.settings = Object.assign({}, state.settings, payload);
+      applyTermOptions();
+      settingsDialog.close();
+      toast(res.saved ? '设置已保存' : '未能写入 settings.json');
+    }).catch(function (err) {
+      settingsHint.textContent = err.message;
+      settingsHint.hidden = false;
+    });
+  });
 
-    call('settings.set', payload)
-      .then(function (res) {
-        view.settings = Object.assign({}, view.settings, payload);
-        hintEl.hidden = false;
-        hintEl.textContent = res && res.restartRequired
-          ? '已保存。引擎参数（线程 / 连接数 / 限速）需要重启 BitFlow 后生效。'
-          : '已保存到 settings.json。';
-        showToast('设置已保存');
-      })
-      .catch(function (error) {
-        showToast(error.message);
-      });
+  function applyTermOptions() {
+    var opt = termOptions();
+    state.sessions.forEach(function (s) {
+      s.term.options.fontFamily = opt.fontFamily;
+      s.term.options.fontSize = opt.fontSize;
+      s.term.options.scrollback = opt.scrollback;
+      s.term.options.cursorStyle = opt.cursorStyle;
+      try { s.fit.fit(); } catch (e) { /* ignore */ }
+    });
   }
 
-  function runProbe() {
-    probeEl.textContent = '正在测速…';
-    var url = document.getElementById('s-probeUrl').value.trim();
-    call('net.probe', url ? { url: url } : {})
-      .catch(function (error) {
-        probeEl.textContent = '失败：' + error.message;
-      });
+  document.getElementById('btn-settings-cancel').addEventListener('click', function () {
+    settingsDialog.close();
+  });
+
+  document.getElementById('btn-probe').addEventListener('click', function () {
+    var box = document.getElementById('probe-result');
+    box.textContent = '正在测速…';
+    api.call('net.probe', { url: document.getElementById('s-probeUrl').value.trim() }).catch(function (err) {
+      box.textContent = err.message;
+    });
+  });
+
+  document.getElementById('btn-open-logdir').addEventListener('click', function () {
+    api.call('log.revealDir', {}).catch(function (err) { toast(err.message); });
+  });
+
+  /* ---------- builtin command palette ---------- */
+
+  var cmdDialog = document.getElementById('cmd-dialog');
+  var cmdLine = document.getElementById('cmd-line');
+
+  function openCmdDialog() {
+    cmdDialog.showModal();
+    setTimeout(function () { cmdLine.focus(); }, 30);
   }
 
-  function bindUi() {
-    document.getElementById('btn-add').addEventListener('click', openDialog);
-    document.getElementById('btn-empty-add').addEventListener('click', openDialog);
-    document.getElementById('btn-cancel-add').addEventListener('click', function () {
-      dialog.close();
-    });
+  document.getElementById('btn-cmd').addEventListener('click', openCmdDialog);
+  document.getElementById('btn-cmd-cancel').addEventListener('click', function () { cmdDialog.close(); });
 
-    btnPause.addEventListener('click', function () {
-      togglePause(true);
+  Array.prototype.forEach.call(document.querySelectorAll('.chip'), function (chip) {
+    chip.addEventListener('click', function () {
+      cmdLine.value = chip.dataset.cmd;
+      cmdLine.focus();
     });
-    btnResume.addEventListener('click', function () {
-      togglePause(false);
-    });
+  });
 
-    document.getElementById('btn-cancelAll').addEventListener('click', function () {
-      call('dl.cancelAll').then(function () {
-        showToast('已取消队列中的所有任务');
-      }).catch(function (error) {
-        showToast(error.message);
+  document.getElementById('cmd-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var line = cmdLine.value.trim();
+    if (!line) return;
+    cmdDialog.close();
+    var s = active();
+    if (s) {
+      s.term.writeln('\x1b[38;5;39m❯ bitflow ' + line + '\x1b[0m');
+    }
+    cmdLine.value = '';
+    api.call('term.exec', { line: line }).catch(function (err) {
+      if (s) s.term.writeln('\x1b[31m' + err.message + '\x1b[0m');
+    });
+  });
+
+  function writeResult(msg) {
+    var s = active();
+    if (!s) return;
+    msg.lines.forEach(function (l) {
+      var color = '0';
+      if (l.kind === 'err') color = '31';
+      else if (l.kind === 'info') color = '36';
+      else if (l.kind === 'echo') color = '90';
+      s.term.writeln(l.text ? '\x1b[' + color + 'm' + l.text + '\x1b[0m' : '');
+    });
+  }
+
+  /* ---------- bridge ---------- */
+
+  api.on(function (msg) {
+    if (msg.type === 'term.data') {
+      state.sessions.forEach(function (s) {
+        if (s.id !== msg.id) return;
+        var text = s.decoder.decode(b64ToBytes(msg.data), { stream: true });
+        s.term.write(text);
       });
-    });
+      return;
+    }
 
-    document.querySelectorAll('.nav-item').forEach(function (node) {
-      node.addEventListener('click', function () {
-        if (node.dataset.view === 'tasks' && node.dataset.filter) setFilter(node.dataset.filter);
-        setScreen(node.dataset.view || 'tasks');
+    if (msg.type === 'term.result') {
+      writeResult(msg);
+      return;
+    }
+
+    if (msg.type === 'tick') {
+      (msg.sessions || []).forEach(function (info) {
+        state.sessions.forEach(function (s) {
+          if (s.id !== info.id) return;
+          if (s.pid !== info.pid) {
+            s.pid = info.pid;
+            if (s.id === state.activeId) el.statPid.textContent = 'pid ' + info.pid;
+          }
+          if (s.alive && !info.alive) {
+            s.alive = false;
+            s.term.writeln('\r\n\x1b[90m[会话已退出]\x1b[0m');
+            renderRail();
+          }
+        });
       });
-    });
-
-    document.getElementById('btn-clear-log').addEventListener('click', function () {
-      termEl.innerHTML = '';
-    });
-
-    document.getElementById('btn-open-logdir').addEventListener('click', function () {
-      call('log.revealDir').catch(function (error) {
-        showToast(error.message);
+      (msg.logs || []).forEach(function (rec) {
+        if (rec.level === 'error' || rec.level === 'fatal') console.warn('[bitflow]', rec.text);
       });
-    });
+      return;
+    }
 
-    document.getElementById('btn-save-settings').addEventListener('click', saveSettings);
-    document.getElementById('btn-probe').addEventListener('click', runProbe);
-
-    form.addEventListener('submit', submitForm);
-    document.getElementById('f-url').addEventListener('input', suggestPath);
-    dialog.addEventListener('close', function () {
-      errEl.hidden = true;
-    });
-
-    termInput.addEventListener('keydown', onTermKey);
-    document.getElementById('term-input-row').addEventListener('click', function () {
-      termInput.focus();
-    });
-    termEl.addEventListener('click', function () {
-      if (!window.getSelection().toString()) termInput.focus();
-    });
-
-    document.addEventListener('keydown', function (event) {
-      if (termInput === document.activeElement) return;
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n') {
-        event.preventDefault();
-        if (!dialog.open) openDialog();
+    if (msg.type === 'probe') {
+      var box = document.getElementById('probe-result');
+      if (msg.ok) {
+        var mb = (msg.received / 1048576).toFixed(2);
+        var speed = (msg.speed / 1048576).toFixed(2);
+        box.textContent = '状态 ' + msg.status + ' · ' + msg.ms.toFixed(0) + ' ms · ' + mb + ' MB · ' + speed + ' MB/s';
+      } else {
+        box.textContent = '测速失败：' + (msg.error || ('HTTP ' + msg.status));
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'l' && view.screen === 'term') {
-        event.preventDefault();
-        termEl.innerHTML = '';
-      }
-      if (event.key === 'Escape' && dialog.open) dialog.close();
-    });
+      return;
+    }
+
+    if (msg.type === 'theme') {
+      state.theme = msg.theme;
+      document.documentElement.dataset.theme = msg.theme;
+      state.sessions.forEach(function (s) { s.term.options.theme = themeColors(); });
+    }
+  });
+
+  /* ---------- layout ---------- */
+
+  function fitActive() {
+    var s = active();
+    if (!s) return;
+    try {
+      s.fit.fit();
+      el.statSize.textContent = s.term.cols + ' × ' + s.term.rows;
+    } catch (e) { /* ignore */ }
   }
 
-  function boot() {
-    bindUi();
+  var fitTimer = 0;
+  window.addEventListener('resize', function () {
+    clearTimeout(fitTimer);
+    fitTimer = setTimeout(fitActive, 80);
+  });
 
-    appendTerm('banner', 'BitFlow terminal · xgcfg / xgcrypto / xgfs / xglog / xgnet / xgproc / xgsecure / xgzip');
-    appendTerm('info', '输入 help 查看命令，↑↓ 翻历史，Ctrl+L 清屏。');
+  /* ---------- wire up ---------- */
 
-    window.Bitflow.on(function (msg) {
-      if (msg.type === 'tick') renderTick(msg);
-      else if (msg.type === 'theme') document.documentElement.dataset.theme = msg.theme;
-    });
+  el.newBtn.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    el.shellMenu.hidden = !el.shellMenu.hidden;
+  });
 
-    call('app.info')
-      .then(function (info) {
-        view.info = info || {};
-        document.documentElement.dataset.theme = info.theme || 'light';
-        document.getElementById('stat-version').textContent = 'BitFlow ' + (info.version || '');
-        document.getElementById('engine-label').textContent = (info.engine || 'XGDL') + ' 引擎';
-        document.getElementById('about-version').textContent = 'BitFlow ' + (info.version || '');
-        document.getElementById('about-engine').textContent = (info.engine || 'XGDL');
-      })
-      .catch(function (error) {
-        showToast(error.message);
-      });
+  el.shellMenu.addEventListener('click', function (ev) {
+    var btn = ev.target.closest('.menu-item');
+    if (!btn) return;
+    newSession(btn.dataset.shell);
+  });
 
-    loadSettings();
-  }
+  document.addEventListener('click', function () {
+    el.shellMenu.hidden = true;
+  });
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
-    boot();
-  }
+  el.emptyNew.addEventListener('click', function () {
+    newSession(state.settings ? state.settings.shell : 'pwsh');
+  });
+
+  el.clearBtn.addEventListener('click', function () {
+    var s = active();
+    if (s) s.term.clear();
+  });
+
+  el.settingsBtn.addEventListener('click', openSettings);
+
+  document.addEventListener('keydown', function (ev) {
+    if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'p') {
+      ev.preventDefault();
+      openCmdDialog();
+    }
+  });
+
+  api.call('settings.get', {}).then(function (s) {
+    state.settings = s;
+    state.theme = document.documentElement.dataset.theme || 'light';
+    renderRail();
+    createSession(s.shell);
+  }).catch(function (err) {
+    renderRail();
+    fatal('读取设置失败：' + err.message);
+  });
 })();

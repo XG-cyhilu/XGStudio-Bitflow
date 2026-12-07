@@ -6,3 +6,5 @@ out/
 *.suo
 *.pdb
 *.ilk
+
+.workbuddy/

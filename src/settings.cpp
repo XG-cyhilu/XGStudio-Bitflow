@@ -35,9 +35,9 @@ std::wstring LogDir() {
     return dir;
 }
 
-std::string DefaultDownloadDir() {
+std::string DefaultStartDir() {
     PWSTR path = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &path)) && path) {
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &path)) && path) {
         std::string result = WToU8(path);
         CoTaskMemFree(path);
         return result;
@@ -62,7 +62,7 @@ bool SettingsStore::Load() {
 
     if (firstRun) {
         s_ = Settings{};
-        s_.downloadDir = DefaultDownloadDir();
+        s_.startDir = DefaultStartDir();
         s_.installId = xgsecure::RandomHex(16);
         return Save();
     }
@@ -70,18 +70,19 @@ bool SettingsStore::Load() {
     std::string err;
     if (!cfg_.Load(path_, &err)) {
         s_ = Settings{};
-        s_.downloadDir = DefaultDownloadDir();
+        s_.startDir = DefaultStartDir();
         s_.installId = xgsecure::RandomHex(16);
         return Save();
     }
 
-    s_.downloadDir = cfg_.GetString("download.dir", DefaultDownloadDir());
-    s_.smallThreads = int(cfg_.GetInt("engine.smallThreads", 16));
-    s_.largeThreads = int(cfg_.GetInt("engine.largeThreads", 4));
-    s_.maxConnections = int(cfg_.GetInt("engine.maxConnections", 48));
-    s_.speedLimitKb = int(cfg_.GetInt("engine.speedLimitKb", 0));
+    s_.shell = cfg_.GetString("term.shell", "pwsh");
+    s_.shellPath = cfg_.GetString("term.shellPath", "");
+    s_.startDir = cfg_.GetString("term.startDir", DefaultStartDir());
+    s_.fontFamily = cfg_.GetString("term.fontFamily", "Cascadia Mono");
+    s_.fontSize = int(cfg_.GetInt("term.fontSize", 14));
+    s_.scrollback = int(cfg_.GetInt("term.scrollback", 8000));
+    s_.cursorStyle = cfg_.GetString("term.cursorStyle", "bar");
     s_.logLevel = cfg_.GetString("log.level", "debug");
-    s_.autoExtract = cfg_.GetBool("zip.autoExtract", true);
     s_.probeUrl = cfg_.GetString("net.probeUrl", Settings{}.probeUrl);
     s_.installId = cfg_.GetString("app.installId", "");
     if (s_.installId.empty()) {
@@ -89,20 +90,23 @@ bool SettingsStore::Load() {
         cfg_.Set("app.installId", xgcfg::Value(s_.installId));
         cfg_.Save();
     }
-    if (s_.downloadDir.empty()) s_.downloadDir = DefaultDownloadDir();
+    if (s_.startDir.empty()) s_.startDir = DefaultStartDir();
+    if (s_.fontSize < 8 || s_.fontSize > 40) s_.fontSize = 14;
+    if (s_.scrollback < 1000) s_.scrollback = 8000;
 
     dirty_ = false;
     return true;
 }
 
 bool SettingsStore::Save() {
-    cfg_.Set("download.dir", xgcfg::Value(s_.downloadDir));
-    cfg_.Set("engine.smallThreads", xgcfg::Value(int64_t(s_.smallThreads)));
-    cfg_.Set("engine.largeThreads", xgcfg::Value(int64_t(s_.largeThreads)));
-    cfg_.Set("engine.maxConnections", xgcfg::Value(int64_t(s_.maxConnections)));
-    cfg_.Set("engine.speedLimitKb", xgcfg::Value(int64_t(s_.speedLimitKb)));
+    cfg_.Set("term.shell", xgcfg::Value(s_.shell));
+    cfg_.Set("term.shellPath", xgcfg::Value(s_.shellPath));
+    cfg_.Set("term.startDir", xgcfg::Value(s_.startDir));
+    cfg_.Set("term.fontFamily", xgcfg::Value(s_.fontFamily));
+    cfg_.Set("term.fontSize", xgcfg::Value(int64_t(s_.fontSize)));
+    cfg_.Set("term.scrollback", xgcfg::Value(int64_t(s_.scrollback)));
+    cfg_.Set("term.cursorStyle", xgcfg::Value(s_.cursorStyle));
     cfg_.Set("log.level", xgcfg::Value(s_.logLevel));
-    cfg_.Set("zip.autoExtract", xgcfg::Value(s_.autoExtract));
     cfg_.Set("net.probeUrl", xgcfg::Value(s_.probeUrl));
     cfg_.Set("app.installId", xgcfg::Value(s_.installId));
 

@@ -4,6 +4,7 @@
 #include "terminal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <mutex>
@@ -15,9 +16,11 @@
 #include <xgfs/xgfs.h>
 #include <xglog/xglog.h>
 #include <xgnet/xgnet.h>
+#include <xgpatch/xgpatch.h>
 #include <xgproc/xgproc.h>
 #include <xgsecure/xgsecure.h>
-#include <xgzip/xgzip.h>
+#include <xgshell/xgshell.h>
+#include <xgwatch/xgwatch.h>
 
 #include "settings.h"
 #include "text.h"
@@ -40,8 +43,11 @@ const wchar_t* kHelp =
     L"cp <src> <dst>          复制（xgfs::Copy）\n"
     L"mv <src> <dst>          移动（xgfs::Move）\n"
     L"hash <alg> <path>       md5/sha1/sha256/sha384/sha512（xgcrypto）\n"
-    L"zip list <zip>          列出压缩包条目（xgzip::List）\n"
-    L"zip extract <zip> [dir] 解压（xgzip::Extract）\n"
+    L"patch inspect <p>       读补丁头（xgpatch）\n"
+    L"patch make <old> <new> <p>  生成二进制差量补丁\n"
+    L"patch apply <old> <p> <new> 应用补丁\n"
+    L"watch <dir> [秒] [过滤]  监视目录改动（xgwatch）\n"
+    L"open <path|url>         用资源管理器 / 浏览器打开（xgshell）\n"
     L"net probe <url>         取一次并报告状态 / 耗时 / 吞吐（xgnet）\n"
     L"net get <url> [file]    下载到文件，缺省落在当前目录\n"
     L"run <command line>      启动子进程并收集输出（xgproc）\n"
@@ -121,7 +127,7 @@ bool Absolute(const std::wstring& path) {
 
 std::wstring Cwd() {
     if (g_cwd.empty()) {
-        g_cwd = U8ToW(DefaultDownloadDir());
+        g_cwd = U8ToW(DefaultStartDir());
         if (g_cwd.empty()) g_cwd = AppDataRoot();
     }
     return g_cwd;
@@ -377,55 +383,112 @@ std::vector<Line> Run(const std::string& rawLine) {
         return lines;
     }
 
-    if (cmd == "zip") {
+    if (cmd == "patch") {
         if (args.size() < 3) {
-            Err(lines, "用法：zip list <zip> | zip extract <zip> [dir]");
+            Err(lines, "用法：patch inspect <p> | patch make <old> <new> <p> | patch apply <old> <p> <new>");
             return lines;
         }
         std::string sub = args[1];
-        std::wstring zip = Resolve(args[2]);
-        if (!xgfs::IsFile(zip)) {
-            Err(lines, "压缩包不存在：" + WToU8(zip));
-            return lines;
-        }
-        if (sub == "list") {
-            std::vector<xgzip::Entry> entries;
+        if (sub == "inspect") {
+            xgpatch::Info info;
             std::string err;
-            if (!xgzip::List(zip, entries, err)) {
-                Err(lines, err.empty() ? "无法读取压缩包" : err);
+            if (!xgpatch::Inspect(Resolve(args[2]), info, &err)) {
+                Err(lines, err.empty() ? "无法读取补丁" : err);
                 return lines;
             }
-            uint64_t total = 0, compressed = 0;
-            for (const auto& e : entries) {
-                total += e.size;
-                compressed += e.compressedSize;
-                std::string row = e.isDir ? "d  " : "   ";
-                row += WToU8(e.name);
-                if (!e.isDir) row += "  " + FmtSize(e.size);
-                if (e.encrypted) row += "  [加密]";
-                Out(lines, row);
-            }
-            Info(lines, std::to_string(entries.size()) + " 项 · 原始 " + FmtSize(total) +
-                          " · 压缩后 " + FmtSize(compressed));
+            char crc[16];
+            std::snprintf(crc, sizeof(crc), "%08X", info.newCrc32);
+            Out(lines, "旧文件 " + FmtSize(info.oldSize) + " → 新文件 " + FmtSize(info.newSize));
+            Info(lines, "平均块 " + std::to_string(info.avgBlock) + " B · 目标 CRC32 " + crc);
             return lines;
         }
-        if (sub == "extract") {
-            std::wstring dest = args.size() > 3 ? Resolve(args[3])
-                                                : xgfs::Join(xgfs::Parent(zip), xgfs::Stem(zip));
-            xgzip::ExtractOptions opt;
-            opt.overwrite = true;
-            xgzip::Result res;
-            if (!xgzip::Extract(zip, dest, opt, res)) {
-                Err(lines, res.error.empty() ? "解压失败" : res.error);
+        if (sub == "make") {
+            if (args.size() < 5) {
+                Err(lines, "用法：patch make <old> <new> <patch>");
                 return lines;
             }
-            Info(lines, "解压到 " + WToU8(dest));
-            Out(lines, std::to_string(res.files) + " 个文件 / " + std::to_string(res.dirs) + " 个目录 · " +
-                          FmtSize(res.bytes) + " · " + std::to_string(res.elapsedMs) + " ms" +
-                          (res.skipped ? " · 跳过 " + std::to_string(res.skipped) : std::string()));
+            xgpatch::Stats st;
+            xgpatch::Progress prog;
+            std::string err;
+            if (!xgpatch::Make(Resolve(args[2]), Resolve(args[3]), Resolve(args[4]),
+                               xgpatch::MakeOptions{}, &st, &prog, &err)) {
+                Err(lines, err.empty() ? "生成补丁失败" : err);
+                return lines;
+            }
+            Out(lines, "补丁 " + FmtSize(st.patchBytes) + "（旧 " + FmtSize(st.oldBytes) + " → 新 " +
+                           FmtSize(st.newBytes) + "）");
+            Info(lines, "COPY " + std::to_string(st.copyOps) + " 段 · LITERAL " + std::to_string(st.literalOps) + " 段");
+            return lines;
+        }
+        if (sub == "apply") {
+            if (args.size() < 5) {
+                Err(lines, "用法：patch apply <old> <patch> <new>");
+                return lines;
+            }
+            xgpatch::Stats st;
+            xgpatch::Progress prog;
+            std::string err;
+            if (!xgpatch::Apply(Resolve(args[2]), Resolve(args[3]), Resolve(args[4]),
+                                xgpatch::ApplyOptions{}, &st, &prog, &err)) {
+                Err(lines, err.empty() ? "应用补丁失败" : err);
+                return lines;
+            }
+            Out(lines, "已生成 " + WToU8(Resolve(args[4])) + "  " + FmtSize(st.newBytes));
+            Info(lines, "COPY " + FmtSize(st.copiedBytes) + " · LITERAL " + FmtSize(st.literalBytes));
             return lines;
         }
         Err(lines, "未知子命令：" + sub);
+        return lines;
+    }
+
+    if (cmd == "watch") {
+        if (args.size() < 2) {
+            Err(lines, "用法：watch <dir> [秒] [过滤]");
+            return lines;
+        }
+        std::wstring dir = Resolve(args[1]);
+        int seconds = args.size() > 2 ? std::atoi(args[2].c_str()) : 5;
+        if (seconds <= 0 || seconds > 120) seconds = 5;
+        xgwatch::Options opt;
+        if (args.size() > 3) opt.filter = U8ToW(args[3]);
+        xgwatch::Watcher watcher;
+        std::string err;
+        if (!watcher.Start(dir, opt, &err)) {
+            Err(lines, err.empty() ? "无法监视该目录" : err);
+            return lines;
+        }
+        Info(lines, "监视 " + WToU8(dir) + " " + std::to_string(seconds) + " 秒…");
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        int count = 0;
+        while (std::chrono::steady_clock::now() < deadline && count < 80) {
+            xgwatch::Event ev;
+            if (!watcher.Poll(ev, 250)) continue;
+            const char* tag = "MOD";
+            if (ev.action == xgwatch::Action::Added) tag = "ADD";
+            else if (ev.action == xgwatch::Action::Removed) tag = "DEL";
+            else if (ev.action == xgwatch::Action::Renamed) tag = "MOV";
+            Out(lines, std::string(tag) + " " + WToU8(ev.path));
+            ++count;
+        }
+        watcher.Stop();
+        Info(lines, "共 " + std::to_string(count) + " 个事件");
+        return lines;
+    }
+
+    if (cmd == "open") {
+        if (args.size() < 2) {
+            Err(lines, "用法：open <path|url>");
+            return lines;
+        }
+        std::string target = text.substr(text.find("open") + 4);
+        while (!target.empty() && target.front() == ' ') target.erase(target.begin());
+        bool isUrl = target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0;
+        bool ok = isUrl ? xgshell::OpenUrl(U8ToW(target)) : xgshell::RevealInExplorer(Resolve(target));
+        if (!ok) {
+            Err(lines, "打开失败：" + target);
+            return lines;
+        }
+        Info(lines, "已在系统中打开");
         return lines;
     }
 

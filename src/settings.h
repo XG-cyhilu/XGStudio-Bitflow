@@ -9,13 +9,14 @@
 #include <xglog/xglog.h>
 
 struct Settings {
-    std::string downloadDir;
-    int smallThreads = 16;
-    int largeThreads = 16;
-    int maxConnections = 32;
-    int speedLimitKb = 0;
+    std::string shell = "pwsh";          // pwsh | powershell | cmd | custom
+    std::string shellPath;               // shell=custom 时使用
+    std::string startDir;                // 留空 = 用户主目录
+    std::string fontFamily = "Cascadia Mono";
+    int fontSize = 14;
+    int scrollback = 8000;
+    std::string cursorStyle = "bar";     // bar | block | underline
     std::string logLevel = "debug";
-    bool autoExtract = true;
     std::string probeUrl = "https://mirrors.aliyun.com/ubuntu/ls-lR.gz";
     std::string installId;
 };
@@ -23,7 +24,7 @@ struct Settings {
 std::wstring AppDataRoot();
 std::wstring SettingsPath();
 std::wstring LogDir();
-std::string DefaultDownloadDir();
+std::string DefaultStartDir();
 xglog::Level ParseLogLevelName(const std::string& name);
 
 class SettingsStore {

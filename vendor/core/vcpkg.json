@@ -1,0 +1,11 @@
+{
+  "name": "cpploclib",
+  "version-string": "1.0.0",
+  "description": "XGstudio C++ 公共组件：XGNET 同步 HTTP 客户端等",
+  "homepage": "https://github.com/XG-cyhilu/XGStudio-cpp-Core",
+  "license": "Apache-2.0",
+  "supports": "windows",
+  "dependencies": [
+    "curl"
+  ]
+}
